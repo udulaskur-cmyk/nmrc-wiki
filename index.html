@@ -31,7 +31,7 @@ const firebaseConfig = {
 };
 
 const main=document.getElementById("main"),q=document.getElementById("q"),auth=document.getElementById("auth");
-let pages={},user=null,store,draftTitle="",seen=new Set();
+let pages={},user=null,store,draftTitle="",seen=new Set(),refs=[];
 const el=(tag,text,props)=>{const e=document.createElement(tag);if(text)e.textContent=text;return Object.assign(e,props||{})};
 const slug=t=>t.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"-").replace(/^-|-$/g,"");
 const link=(text,to,cls)=>el("a",text,{href:"#/"+to,className:cls||""});
@@ -65,7 +65,7 @@ async function fireStore(){
   };
 }
 
-function preview(id){return pages[id].body.replace(/\[\[image:[^\]]*\]\]|\[\[|\]\]|##/g,"").trim().slice(0,160)+"…"}
+function preview(id){return pages[id].body.replace(/\{\{[^{}]*\}\}|<ref>.*?<\/ref>|\[\[image:[^\]]*\]\]|\[\[|\]\]|'{2,}|={2,}|##/gi,"").trim().slice(0,160)+"…"}
 function pageLink(id,label){seen.add(id);const a=link(label,"wiki/"+id);a.title=preview(id);return a}
 // Links the first mention of every other article's title, like Wikipedia.
 function autoLink(parent,text){
@@ -83,12 +83,23 @@ function picture(parent,id,caption){
   store.img(id).then(src=>{if(src?.startsWith("data:image/"))img.src=src}).catch(()=>{img.alt="Picture couldn’t load"});
 }
 function rich(parent,text){
-  text.split(/(\[\[[^\]]+\]\])/).forEach(part=>{
+  let bold=false,ital=false;
+  text.split(/(<ref>.*?<\/ref>|\[\[[^\]]+\]\]|\[https?:\/\/[^\s\]]+[^\]]*\]|'{3}|'')/).forEach(part=>{
+    if(part==="'''"){bold=!bold;return}
+    if(part==="''"){ital=!ital;return}
+    if(!part)return;
+    let out=parent;
+    if(bold)out=out.appendChild(el("b"));
+    if(ital)out=out.appendChild(el("i"));
+    const ref=part.match(/^<ref>(.*)<\/ref>$/);
+    if(ref){refs.push(ref[1]);out.append(el("sup","["+refs.length+"]"));return}
+    const ext=part.match(/^\[(https?:\/\/[^\s\]]+)\s*([^\]]*)\]$/);
+    if(ext){out.append(el("a",ext[2]||ext[1],{href:ext[1],rel:"noopener"}));return}
     const m=part.match(/^\[\[([^|\]]+)\|?([^\]]*)\]\]$/);
-    if(!m){autoLink(parent,part);return}
-    if(m[1].startsWith("image:")){picture(parent,m[1].slice(6),m[2]);return}
+    if(!m){autoLink(out,part);return}
+    if(m[1].startsWith("image:")){picture(out,m[1].slice(6),m[2]);return}
     const id=slug(m[1]),label=m[2]||m[1];
-    parent.append(pages[id]?pageLink(id,label):Object.assign(link(label,"new","red"),{onclick:()=>draftTitle=m[1]}));
+    out.append(pages[id]?pageLink(id,label):Object.assign(link(label,"new","red"),{onclick:()=>draftTitle=m[1]}));
   });
 }
 async function shrink(file){
@@ -102,15 +113,27 @@ async function shrink(file){
   throw Error("That picture is too large.");
 }
 function article(doc){
-  seen=new Set([slug(doc.title)]);
+  seen=new Set([slug(doc.title)]);refs=[];
   if(doc.info){const a=el("aside","",{className:"box"});rich(a,doc.info);main.append(a)}
   const toc=el("div","",{className:"box toc"}),body=el("div");
-  doc.body.split(/\n/).reduce((p,line)=>{
-    if(line.startsWith("## ")){const h=el("h2",line.slice(3));body.append(h);toc.append(el("button",line.slice(3),{onclick:()=>h.scrollIntoView()}));return null}
-    if(!line.trim())return null;
-    if(!p){p=el("p");body.append(p)}else p.append("\n");
-    rich(p,line);return p;
-  },null);
+  let p=null,list=null;
+  for(const line of doc.body.replace(/\{\{(?!reflist)[^{}]*\}\}/gi,"").split("\n")){
+    const head=line.match(/^(={2,4})\s*(.+?)\s*\1\s*$/)||line.match(/^(##) (.+)$/);
+    const item=line.match(/^\*\s*(.+)$/);
+    if(head){
+      const h=el(head[1].length>2?"h3":"h2",head[2].replace(/'{2,}|\[\[|\]\]/g,""));
+      body.append(h);toc.append(el("button",(head[1].length>2?"– ":"")+h.textContent,{onclick:()=>h.scrollIntoView()}));p=list=null;
+    }else if(item){
+      if(!list){list=el("ul");body.append(list);p=null}
+      rich(list.appendChild(el("li")),item[1]);
+    }else if(/^\{\{reflist\}\}$/i.test(line.trim())){
+      const o=body.appendChild(el("ol"));refs.forEach(r=>rich(o.appendChild(el("li")),r));p=list=null;
+    }else if(!line.trim())p=list=null;
+    else{
+      if(!p){p=body.appendChild(el("p"));list=null}else p.append("\n");
+      rich(p,line);
+    }
+  }
   if(toc.children.length>1){toc.prepend(el("b","Contents"));main.append(toc)}
   main.append(body);
   if(doc.cat){const c=el("div","Category: ",{className:"box"});c.style.clear="both";c.append(link(doc.cat,"category/"+encodeURIComponent(doc.cat)));main.append(c)}
@@ -141,7 +164,7 @@ function editor(id,old){
     }catch(e){msg.textContent="Couldn’t add the picture: "+e.message}
     btn.disabled=false;pick.value="";
   };
-  main.append(el("p","## makes a heading. [[Title]] or [[Title|shown text]] makes a link."));
+  main.append(el("p","Wikitext works: == Heading ==, '''bold''', ''italic'', * list, [[Title]], <ref>source</ref> and {{Reflist}}."));
   const msg=el("p","",{className:"red"});
   const btn=el("button","Publish changes",{onclick:async()=>{
     const key=id||slug(t.value);
