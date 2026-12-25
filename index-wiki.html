@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NMRC Wiki</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--side:#f8f9fa;--ink:#202122;--line:#a2a9b1;--link:#36c;--red:#b32424}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101418;--side:#202428;--ink:#eaecf0;--line:#54595d;--link:#88a3e8;--red:#fd7865}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}.red{color:var(--red)}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}
+.logo{font:28px Georgia,serif;color:var(--ink)}#q{flex:1 1 200px;max-width:460px}
+.wrap{display:flex;flex-wrap:wrap;max-width:1200px;margin:auto}nav{flex:0 0 190px;padding:16px}nav a{display:block}
+main{flex:1 1 320px;min-width:0;padding:8px 24px}h1,h2{font-family:Georgia,serif;font-weight:400;border-bottom:1px solid var(--line)}
+input,textarea,button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:2px;padding:6px 10px}
+main input,textarea{display:block;width:100%}button{cursor:pointer}
+.tabs{display:flex;gap:16px;justify-content:flex-end}.box{background:var(--side);border:1px solid var(--line);padding:10px;font-size:14px}
+aside{float:right;width:260px;margin:0 0 12px 16px;white-space:pre-line}.toc{display:table;margin:12px 0}.toc button{display:block;border:0;background:none;color:var(--link);padding:0}
+p{white-space:pre-line}
+@media(max-width:700px){nav{flex-basis:100%;display:flex;flex-wrap:wrap;gap:12px;background:var(--side)}aside{float:none;width:auto;margin:0}}
+</style></head><body>
+<header><a class="logo" href="#/">NMRC Wiki</a><input id="q" type="search" placeholder="Search NMRC Wiki" aria-label="Search"><button id="auth" hidden>Log in</button></header>
+<div class="wrap"><nav><a href="#/">Main page</a><a href="#/recent">Recent changes</a><a href="#/random">Random article</a><a href="#/new">Create article</a></nav><main id="main">Loading…</main></div>
+<script type="module">
+// Paste your Firebase config here. While it is null, the wiki runs in test mode (saved only in your browser).
+const firebaseConfig = null;
+
+const main=document.getElementById("main"),q=document.getElementById("q"),auth=document.getElementById("auth");
+let pages={},user=null,store,draftTitle="";
+const el=(tag,text,props)=>{const e=document.createElement(tag);if(text)e.textContent=text;return Object.assign(e,props||{})};
+const slug=t=>t.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"-").replace(/^-|-$/g,"");
+const link=(text,to,cls)=>el("a",text,{href:"#/"+to,className:cls||""});
+
+async function localStore(){
+  const read=()=>{try{return JSON.parse(localStorage.nmrc)}catch{return{pages:{},revs:[]}}};
+  user={displayName:"Tester"};
+  return{
+    pages:async()=>read().pages,
+    revs:async id=>read().revs.filter(r=>!id||r.page===id).sort((a,b)=>b.at-a.at).slice(0,200),
+    save:async(id,doc)=>{const d=read();d.pages[id]=doc;d.revs.push({...doc,page:id});localStorage.nmrc=JSON.stringify(d)}
+  };
+}
+async function fireStore(){
+  const base="https://www.gstatic.com/firebasejs/10.12.2/firebase-";
+  const [A,U,F]=await Promise.all(["app","auth","firestore"].map(n=>import(base+n+".js")));
+  const app=A.initializeApp(firebaseConfig),au=U.getAuth(app),db=F.getFirestore(app);
+  auth.hidden=false;
+  auth.onclick=()=>user?U.signOut(au):U.signInWithPopup(au,new U.GoogleAuthProvider()).catch(e=>alert("Login failed: "+e.code));
+  U.onAuthStateChanged(au,u=>{user=u;auth.textContent=u?"Log out ("+u.displayName+")":"Log in"});
+  const data=s=>s.docs.map(d=>d.data()),revs=F.collection(db,"revisions");
+  return{
+    pages:async()=>Object.fromEntries((await F.getDocs(F.collection(db,"pages"))).docs.map(d=>[d.id,d.data()])),
+    revs:async id=>id?data(await F.getDocs(F.query(revs,F.where("page","==",id)))).sort((a,b)=>b.at-a.at)
+      :data(await F.getDocs(F.query(revs,F.orderBy("at","desc"),F.limit(100)))),
+    save:(id,doc)=>{const b=F.writeBatch(db);b.set(F.doc(db,"pages",id),doc);b.set(F.doc(revs),{...doc,page:id});return b.commit()}
+  };
+}
+
+function rich(parent,text){
+  text.split(/(\[\[[^\]]+\]\])/).forEach(part=>{
+    const m=part.match(/^\[\[([^|\]]+)\|?([^\]]*)\]\]$/);
+    if(!m){parent.append(part);return}
+    const id=slug(m[1]),label=m[2]||m[1];
+    parent.append(pages[id]?link(label,"wiki/"+id):Object.assign(link(label,"new","red"),{onclick:()=>draftTitle=m[1]}));
+  });
+}
+function article(doc){
+  if(doc.info){const a=el("aside","",{className:"box"});rich(a,doc.info);main.append(a)}
+  const toc=el("div","",{className:"box toc"}),body=el("div");
+  doc.body.split(/\n/).reduce((p,line)=>{
+    if(line.startsWith("## ")){const h=el("h2",line.slice(3));body.append(h);toc.append(el("button",line.slice(3),{onclick:()=>h.scrollIntoView()}));return null}
+    if(!line.trim())return null;
+    if(!p){p=el("p");body.append(p)}else p.append("\n");
+    rich(p,line);return p;
+  },null);
+  if(toc.children.length>1){toc.prepend(el("b","Contents"));main.append(toc)}
+  main.append(body);
+  if(doc.cat){const c=el("div","Category: ",{className:"box"});c.style.clear="both";c.append(link(doc.cat,"category/"+encodeURIComponent(doc.cat)));main.append(c)}
+}
+function listing(title,items){
+  main.append(el("h1",title));
+  if(!items.length){main.append(el("p","No articles here yet."));return}
+  const u=el("ul");
+  items.sort((a,b)=>a[1].title.localeCompare(b[1].title)).forEach(([id,p])=>{const li=el("li");li.append(link(p.title,"wiki/"+id));u.append(li)});
+  main.append(u);
+}
+function editor(id,old){
+  if(!user){main.append(el("h1","Log in to edit"),el("p","Use the Log in button at the top."));return}
+  const d=old||{title:draftTitle,cat:"",info:"",body:""};draftTitle="";
+  const field=(name,tag,value,props)=>{const l=el("label",name),i=el(tag,"",props);i.value=value;l.append(i);main.append(l);return i};
+  main.append(el("h1",id?"Editing "+d.title:"Create article"));
+  const t=field("Title","input",d.title,{readOnly:!!id}),c=field("Category","input",d.cat),
+    n=field("Infobox (one fact per line)","textarea",d.info,{rows:3}),
+    b=field("Text","textarea",d.body,{rows:16}),s=field("Edit summary","input","");
+  main.append(el("p","## makes a heading. [[Title]] or [[Title|shown text]] makes a link."));
+  const msg=el("p","",{className:"red"});
+  const btn=el("button","Publish changes",{onclick:async()=>{
+    const key=id||slug(t.value);
+    if(!key||!b.value.trim()){msg.textContent="Add a title and some text.";return}
+    btn.disabled=true;
+    try{
+      const now=(await store.pages())[key];
+      if(!id&&now)throw Error("An article with that title already exists.");
+      if(id&&now&&now.at!==d.at)throw Error("Someone else edited this while you were writing. Copy your text, reload and add it again.");
+      await store.save(key,{title:t.value.trim(),cat:c.value.trim(),info:n.value.trim(),body:b.value.trim(),summary:s.value.trim(),by:user.displayName||"Unknown",at:Date.now()});
+      location.hash="#/wiki/"+key;
+    }catch(e){btn.disabled=false;msg.textContent=e.code==="permission-denied"?"Your account isn’t on the editor list.":e.message}
+  }});
+  main.append(btn,msg);
+}
+async function render(){
+  const here=location.hash,[,view="",arg="",rev]=here.split("/").map(decodeURIComponent);
+  try{
+    pages=await store.pages();
+    const revs=view==="history"||view==="recent"?await store.revs(arg):[];
+    if(here!==location.hash)return;
+    main.replaceChildren();
+    const all=Object.entries(pages),p=pages[arg];
+    if(view==="wiki"||view==="history"||view==="edit"){
+      if(!p){main.append(el("p","This article doesn’t exist yet. "),link("Create it","new"));return}
+      const tabs=el("div","",{className:"tabs"});
+      tabs.append(link("Read","wiki/"+arg),link("Edit","edit/"+arg),link("View history","history/"+arg));main.append(tabs);
+    }
+    if(view==="wiki"){main.append(el("h1",p.title));article(p)}
+    else if(view==="edit")editor(arg,p);
+    else if(view==="new")editor();
+    else if(view==="history"||view==="recent"){
+      const old=rev&&revs.find(r=>String(r.at)===rev);
+      if(old){
+        main.append(el("h1",old.title),el("p","Old version from "+new Date(old.at).toLocaleString()));
+        main.append(el("button","Restore this version",{onclick:async()=>{
+          try{await store.save(arg,{title:old.title,cat:old.cat,info:old.info,body:old.body,summary:"Restored an old version",by:user?.displayName||"Unknown",at:Date.now()});location.hash="#/wiki/"+arg}
+          catch{alert("You need to be logged in as an editor.")}}}));
+        article(old);return;
+      }
+      main.append(el("h1",view==="recent"?"Recent changes":"History of "+p.title));
+      const u=el("ul");
+      revs.forEach(r=>{const li=el("li");li.append(link(new Date(r.at).toLocaleString(),"history/"+r.page+"/"+r.at)," ",link(r.title,"wiki/"+r.page)," by "+r.by+(r.summary?" ("+r.summary+")":""));u.append(li)});
+      main.append(u);
+    }
+    else if(view==="category")listing("Category: "+arg,all.filter(([,x])=>x.cat===arg));
+    else if(view==="search")listing("Search results",all.filter(([,x])=>(x.title+" "+x.body).toLowerCase().includes(arg.toLowerCase())));
+    else if(view==="random"){const r=all[Math.floor(Math.random()*all.length)];location.replace(r?"#/wiki/"+r[0]:"#/new")}
+    else listing("Welcome to the NMRC Wiki",all);
+  }catch(e){main.textContent="Couldn’t load the wiki: "+e.message}
+}
+q.onkeydown=e=>{if(e.key==="Enter")location.hash="#/search/"+encodeURIComponent(q.value)};
+store=await(firebaseConfig?fireStore():localStore());
+addEventListener("hashchange",render);render();
+</script></body></html>
