@@ -15,17 +15,23 @@ input,textarea,button{font:inherit;color:var(--ink);background:var(--bg);border:
 main input,textarea{display:block;width:100%}button{cursor:pointer}
 .tabs{display:flex;gap:16px;justify-content:flex-end}.box{background:var(--side);border:1px solid var(--line);padding:10px;font-size:14px}
 aside{float:right;width:260px;margin:0 0 12px 16px;white-space:pre-line}.toc{display:table;margin:12px 0}.toc button{display:block;border:0;background:none;color:var(--link);padding:0}
-p{white-space:pre-line}
+p{white-space:pre-line}img{max-width:100%;height:auto}.pic{display:block;margin:8px 0;font-size:14px}
 @media(max-width:700px){nav{flex-basis:100%;display:flex;flex-wrap:wrap;gap:12px;background:var(--side)}aside{float:none;width:auto;margin:0}}
 </style></head><body>
 <header><a class="logo" href="#/">NMRC Wiki</a><input id="q" type="search" placeholder="Search NMRC Wiki" aria-label="Search"><button id="auth" hidden>Log in</button></header>
 <div class="wrap"><nav><a href="#/">Main page</a><a href="#/recent">Recent changes</a><a href="#/random">Random article</a><a href="#/new">Create article</a></nav><main id="main">Loading…</main></div>
 <script type="module">
-// Paste your Firebase config here. While it is null, the wiki runs in test mode (saved only in your browser).
-const firebaseConfig = null;
+const firebaseConfig = {
+  apiKey: "AIzaSyDKYCe5DDVm3X1CFaMRdYI5VX59rqSJGOM",
+  authDomain: "nmrc-wiki.firebaseapp.com",
+  projectId: "nmrc-wiki",
+  storageBucket: "nmrc-wiki.firebasestorage.app",
+  messagingSenderId: "956603129993",
+  appId: "1:956603129993:web:227ec0ec527e3b0111e658"
+};
 
 const main=document.getElementById("main"),q=document.getElementById("q"),auth=document.getElementById("auth");
-let pages={},user=null,store,draftTitle="";
+let pages={},user=null,store,draftTitle="",seen=new Set();
 const el=(tag,text,props)=>{const e=document.createElement(tag);if(text)e.textContent=text;return Object.assign(e,props||{})};
 const slug=t=>t.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"-").replace(/^-|-$/g,"");
 const link=(text,to,cls)=>el("a",text,{href:"#/"+to,className:cls||""});
@@ -36,6 +42,8 @@ async function localStore(){
   return{
     pages:async()=>read().pages,
     revs:async id=>read().revs.filter(r=>!id||r.page===id).sort((a,b)=>b.at-a.at).slice(0,200),
+    img:async id=>read().imgs?.[id],
+    saveImg:async data=>{const d=read(),id="i"+Date.now();(d.imgs??={})[id]=data;localStorage.nmrc=JSON.stringify(d);return id},
     save:async(id,doc)=>{const d=read();d.pages[id]=doc;d.revs.push({...doc,page:id});localStorage.nmrc=JSON.stringify(d)}
   };
 }
@@ -51,19 +59,50 @@ async function fireStore(){
     pages:async()=>Object.fromEntries((await F.getDocs(F.collection(db,"pages"))).docs.map(d=>[d.id,d.data()])),
     revs:async id=>id?data(await F.getDocs(F.query(revs,F.where("page","==",id)))).sort((a,b)=>b.at-a.at)
       :data(await F.getDocs(F.query(revs,F.orderBy("at","desc"),F.limit(100)))),
+    img:async id=>(await F.getDoc(F.doc(db,"images",id))).data()?.data,
+    saveImg:async data=>(await F.addDoc(F.collection(db,"images"),{data})).id,
     save:(id,doc)=>{const b=F.writeBatch(db);b.set(F.doc(db,"pages",id),doc);b.set(F.doc(revs),{...doc,page:id});return b.commit()}
   };
 }
 
+function preview(id){return pages[id].body.replace(/\[\[image:[^\]]*\]\]|\[\[|\]\]|##/g,"").trim().slice(0,160)+"…"}
+function pageLink(id,label){seen.add(id);const a=link(label,"wiki/"+id);a.title=preview(id);return a}
+// Links the first mention of every other article's title, like Wikipedia.
+function autoLink(parent,text){
+  const names=Object.entries(pages).filter(([id])=>!seen.has(id)).map(([,p])=>p.title).sort((a,b)=>b.length-a.length);
+  if(!names.length){parent.append(text);return}
+  const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  text.split(new RegExp("(?<![\\p{L}\\p{N}])("+names.map(esc).join("|")+")(?![\\p{L}\\p{N}])","giu")).forEach((part,i)=>{
+    const id=slug(part);
+    parent.append(i%2&&pages[id]&&!seen.has(id)?pageLink(id,part):part);
+  });
+}
+function picture(parent,id,caption){
+  const f=el("span","",{className:"pic"}),img=el("img","",{alt:caption});
+  f.append(img,el("span",caption));parent.append(f);
+  store.img(id).then(src=>{if(src?.startsWith("data:image/"))img.src=src}).catch(()=>{img.alt="Picture couldn’t load"});
+}
 function rich(parent,text){
   text.split(/(\[\[[^\]]+\]\])/).forEach(part=>{
     const m=part.match(/^\[\[([^|\]]+)\|?([^\]]*)\]\]$/);
-    if(!m){parent.append(part);return}
+    if(!m){autoLink(parent,part);return}
+    if(m[1].startsWith("image:")){picture(parent,m[1].slice(6),m[2]);return}
     const id=slug(m[1]),label=m[2]||m[1];
-    parent.append(pages[id]?link(label,"wiki/"+id):Object.assign(link(label,"new","red"),{onclick:()=>draftTitle=m[1]}));
+    parent.append(pages[id]?pageLink(id,label):Object.assign(link(label,"new","red"),{onclick:()=>draftTitle=m[1]}));
   });
 }
+async function shrink(file){
+  const bmp=await createImageBitmap(file);
+  for(let max=1200;max>200;max*=.75){
+    const k=Math.min(1,max/Math.max(bmp.width,bmp.height)),c=el("canvas","",{width:Math.round(bmp.width*k),height:Math.round(bmp.height*k)}),x=c.getContext("2d");
+    x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.drawImage(bmp,0,0,c.width,c.height);
+    const data=c.toDataURL("image/jpeg",.8);
+    if(data.length<700000)return data;
+  }
+  throw Error("That picture is too large.");
+}
 function article(doc){
+  seen=new Set([slug(doc.title)]);
   if(doc.info){const a=el("aside","",{className:"box"});rich(a,doc.info);main.append(a)}
   const toc=el("div","",{className:"box toc"}),body=el("div");
   doc.body.split(/\n/).reduce((p,line)=>{
@@ -91,6 +130,17 @@ function editor(id,old){
   const t=field("Title","input",d.title,{readOnly:!!id}),c=field("Category","input",d.cat),
     n=field("Infobox (one fact per line)","textarea",d.info,{rows:3}),
     b=field("Text","textarea",d.body,{rows:16}),s=field("Edit summary","input","");
+  const pick=field("Add a picture (to the text, where your cursor is)","input","",{type:"file",accept:"image/*"});
+  pick.onchange=async()=>{
+    const file=pick.files[0];if(!file)return;
+    msg.textContent="Uploading picture…";btn.disabled=true;
+    try{
+      const pid=await store.saveImg(await shrink(file));
+      b.setRangeText("\n[[image:"+pid+"|Write a caption here]]\n",b.selectionStart,b.selectionEnd,"end");
+      msg.textContent="Picture added. You can change its caption in the text.";
+    }catch(e){msg.textContent="Couldn’t add the picture: "+e.message}
+    btn.disabled=false;pick.value="";
+  };
   main.append(el("p","## makes a heading. [[Title]] or [[Title|shown text]] makes a link."));
   const msg=el("p","",{className:"red"});
   const btn=el("button","Publish changes",{onclick:async()=>{
