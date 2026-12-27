@@ -19,7 +19,7 @@ p{white-space:pre-line}img{max-width:100%;height:auto}.pic{display:block;margin:
 @media(max-width:700px){nav{flex-basis:100%;display:flex;flex-wrap:wrap;gap:12px;background:var(--side)}aside{float:none;width:auto;margin:0}}
 </style></head><body>
 <header><a class="logo" href="#/">NMRC Wiki</a><input id="q" type="search" placeholder="Search NMRC Wiki" aria-label="Search"><button id="auth" hidden>Log in</button></header>
-<div class="wrap"><nav><a href="#/">Main page</a><a href="#/recent">Recent changes</a><a href="#/random">Random article</a><a href="#/new">Create article</a></nav><main id="main">Loading…</main></div>
+<div class="wrap"><nav><a href="#/">Main page</a><a href="#/recent">Recent changes</a><a href="#/random">Random article</a><a href="#/new">Create article</a><a href="#/votes">Votes</a></nav><main id="main">Loading…</main></div>
 <script type="module">
 const firebaseConfig = {
   apiKey: "AIzaSyDKYCe5DDVm3X1CFaMRdYI5VX59rqSJGOM",
@@ -38,8 +38,12 @@ const link=(text,to,cls)=>el("a",text,{href:"#/"+to,className:cls||""});
 
 async function localStore(){
   const read=()=>{try{return JSON.parse(localStorage.nmrc)}catch{return{pages:{},revs:[]}}};
-  user={displayName:"Tester"};
+  user={displayName:"Tester",uid:"test"};
+  const put=d=>localStorage.nmrc=JSON.stringify(d);
   return{
+    polls:async()=>Object.entries(read().polls||{}).map(([id,p])=>({...p,id})),
+    addPoll:async p=>{const d=read();(d.polls??={})["v"+p.at]={...p,votes:{}};put(d)},
+    vote:async(id,choice)=>{const d=read();d.polls[id].votes[user.uid]={choice,name:user.displayName};put(d)},
     pages:async()=>read().pages,
     revs:async id=>read().revs.filter(r=>!id||r.page===id).sort((a,b)=>b.at-a.at).slice(0,200),
     img:async id=>read().imgs?.[id],
@@ -55,7 +59,12 @@ async function fireStore(){
   auth.onclick=()=>user?U.signOut(au):U.signInWithPopup(au,new U.GoogleAuthProvider()).catch(e=>alert("Login failed: "+e.code));
   U.onAuthStateChanged(au,u=>{user=u;auth.textContent=u?"Log out ("+u.displayName+")":"Log in"});
   const data=s=>s.docs.map(d=>d.data()),revs=F.collection(db,"revisions");
+  const polls=F.collection(db,"polls");
   return{
+    polls:async()=>Promise.all((await F.getDocs(polls)).docs.map(async d=>({...d.data(),id:d.id,
+      votes:Object.fromEntries((await F.getDocs(F.collection(d.ref,"votes"))).docs.map(v=>[v.id,v.data()]))}))),
+    addPoll:p=>F.addDoc(polls,p),
+    vote:(id,choice)=>F.setDoc(F.doc(db,"polls",id,"votes",user.uid),{choice,name:user.displayName||"Unknown"}),
     pages:async()=>Object.fromEntries((await F.getDocs(F.collection(db,"pages"))).docs.map(d=>[d.id,d.data()])),
     revs:async id=>id?data(await F.getDocs(F.query(revs,F.where("page","==",id)))).sort((a,b)=>b.at-a.at)
       :data(await F.getDocs(F.query(revs,F.orderBy("at","desc"),F.limit(100)))),
@@ -180,9 +189,39 @@ function editor(id,old){
   }});
   main.append(btn,msg);
 }
+async function votes(here){
+  const list=(await store.polls()).sort((x,y)=>y.at-x.at);
+  if(here!==location.hash)return;
+  main.replaceChildren(el("h1","Votes"),el("p","One person, one vote. You can change your vote until voting closes. Votes are public."));
+  const msg=el("p","",{className:"red"});main.append(msg);
+  const act=async fn=>{try{await fn();render()}catch(e){msg.textContent=e.code==="permission-denied"?"Not allowed. Check that voting is open and your account is on the editor list.":e.message;msg.scrollIntoView()}};
+  for(const v of list){
+    const open=Date.now()<v.ends,cast=Object.values(v.votes),box=el("div","",{className:"box"});
+    box.style.marginBottom="12px";
+    box.append(el("h2",v.title),el("p",(open?"Open until ":"Closed ")+new Date(v.ends).toLocaleString()+". Started by "+v.by+"."));
+    const counts=v.options.map((_,i)=>cast.filter(c=>c.choice===i).length),top=Math.max(...counts);
+    v.options.forEach((o,i)=>{
+      const names=cast.filter(c=>c.choice===i).map(c=>c.name).join(", ");
+      const row=el("p",o+": "+counts[i]+(names?" ("+names+")":"")+(!open&&top&&counts[i]===top?(counts.filter(n=>n===top).length>1?" – tied":" – winner"):"")+" ");
+      if(open&&user)row.append(el("button",v.votes[user.uid]?.choice===i?"✓ Your vote":"Vote",{onclick:()=>act(()=>store.vote(v.id,i))}));
+      box.append(row);
+    });
+    main.append(box);
+  }
+  if(!user){main.append(el("p","Log in to vote or start a vote."));return}
+  const field=(name,tag,props)=>{const l=el("label",name),i=el(tag,"",props);l.append(i);main.append(l);return i};
+  main.append(el("h2","Start a vote"));
+  const t=field("Question","input"),o=field("Options (one per line)","textarea",{rows:4}),d=field("Days open","input",{type:"number",min:1,max:30,value:3});
+  main.append(el("button","Start vote",{onclick:()=>{
+    const options=o.value.split("\n").map(s=>s.trim()).filter(Boolean),days=Math.min(30,Math.max(1,Number(d.value)||3)),at=Date.now();
+    if(!t.value.trim()||options.length<2){msg.textContent="Add a question and at least two options.";msg.scrollIntoView();return}
+    act(()=>store.addPoll({title:t.value.trim(),options,at,ends:at+days*864e5,by:user.displayName||"Unknown"}));
+  }}));
+}
 async function render(){
   const here=location.hash,[,view="",arg="",rev]=here.split("/").map(decodeURIComponent);
   try{
+    if(view==="votes"){await votes(here);return}
     pages=await store.pages();
     const revs=view==="history"||view==="recent"?await store.revs(arg):[];
     if(here!==location.hash)return;
