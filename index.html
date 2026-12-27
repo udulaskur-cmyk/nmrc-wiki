@@ -43,6 +43,7 @@ async function localStore(){
   return{
     polls:async()=>Object.entries(read().polls||{}).map(([id,p])=>({...p,id})),
     addPoll:async p=>{const d=read();(d.polls??={})["v"+p.at]={...p,votes:{}};put(d)},
+    voterId:()=>user.uid,
     vote:async(id,choice)=>{const d=read();d.polls[id].votes[user.uid]={choice,name:user.displayName};put(d)},
     pages:async()=>read().pages,
     revs:async id=>read().revs.filter(r=>!id||r.page===id).sort((a,b)=>b.at-a.at).slice(0,200),
@@ -57,14 +58,19 @@ async function fireStore(){
   const app=A.initializeApp(firebaseConfig),au=U.getAuth(app),db=F.getFirestore(app);
   auth.hidden=false;
   auth.onclick=()=>user?U.signOut(au):U.signInWithPopup(au,new U.GoogleAuthProvider()).catch(e=>alert("Login failed: "+e.code));
-  U.onAuthStateChanged(au,u=>{user=u;auth.textContent=u?"Log out ("+u.displayName+")":"Log in"});
+  U.onAuthStateChanged(au,u=>{user=u&&!u.isAnonymous?u:null;auth.textContent=user?"Log out ("+user.displayName+")":"Log in";if(location.hash==="#/votes")render()});
   const data=s=>s.docs.map(d=>d.data()),revs=F.collection(db,"revisions");
   const polls=F.collection(db,"polls");
   return{
     polls:async()=>Promise.all((await F.getDocs(polls)).docs.map(async d=>({...d.data(),id:d.id,
       votes:Object.fromEntries((await F.getDocs(F.collection(d.ref,"votes"))).docs.map(v=>[v.id,v.data()]))}))),
     addPoll:p=>F.addDoc(polls,p),
-    vote:(id,choice)=>F.setDoc(F.doc(db,"polls",id,"votes",user.uid),{choice,name:user.displayName||"Unknown"}),
+    voterId:()=>au.currentUser?.uid,
+    vote:async(id,choice)=>{
+      await au.authStateReady();
+      const u=au.currentUser||(await U.signInAnonymously(au)).user;
+      await F.setDoc(F.doc(db,"polls",id,"votes",u.uid),{choice,name:u.isAnonymous?"Guest":u.displayName||"Unknown"});
+    },
     pages:async()=>Object.fromEntries((await F.getDocs(F.collection(db,"pages"))).docs.map(d=>[d.id,d.data()])),
     revs:async id=>id?data(await F.getDocs(F.query(revs,F.where("page","==",id)))).sort((a,b)=>b.at-a.at)
       :data(await F.getDocs(F.query(revs,F.orderBy("at","desc"),F.limit(100)))),
@@ -194,7 +200,7 @@ async function votes(here){
   if(here!==location.hash)return;
   main.replaceChildren(el("h1","Votes"),el("p","One person, one vote. You can change your vote until voting closes. Votes are public."));
   const msg=el("p","",{className:"red"});main.append(msg);
-  const act=async fn=>{try{await fn();render()}catch(e){msg.textContent=e.code==="permission-denied"?"Not allowed. Check that voting is open and your account is on the editor list.":e.message;msg.scrollIntoView()}};
+  const act=async fn=>{try{await fn();render()}catch(e){msg.textContent=e.code==="permission-denied"?"Not allowed. Voting may be closed, or your account isn’t on the editor list.":e.message;msg.scrollIntoView()}};
   for(const v of list){
     const open=Date.now()<v.ends,cast=Object.values(v.votes),box=el("div","",{className:"box"});
     box.style.marginBottom="12px";
@@ -203,12 +209,12 @@ async function votes(here){
     v.options.forEach((o,i)=>{
       const names=cast.filter(c=>c.choice===i).map(c=>c.name).join(", ");
       const row=el("p",o+": "+counts[i]+(names?" ("+names+")":"")+(!open&&top&&counts[i]===top?(counts.filter(n=>n===top).length>1?" – tied":" – winner"):"")+" ");
-      if(open&&user)row.append(el("button",v.votes[user.uid]?.choice===i?"✓ Your vote":"Vote",{onclick:()=>act(()=>store.vote(v.id,i))}));
+      if(open)row.append(el("button",v.votes[store.voterId()]?.choice===i?"✓ Your vote":"Vote",{onclick:()=>act(()=>store.vote(v.id,i))}));
       box.append(row);
     });
     main.append(box);
   }
-  if(!user){main.append(el("p","Log in to vote or start a vote."));return}
+  if(!user){main.append(el("p","Anyone can vote. Log in to start a vote."));return}
   const field=(name,tag,props)=>{const l=el("label",name),i=el(tag,"",props);l.append(i);main.append(l);return i};
   main.append(el("h2","Start a vote"));
   const t=field("Question","input"),o=field("Options (one per line)","textarea",{rows:4}),d=field("Days open","input",{type:"number",min:1,max:30,value:3});
