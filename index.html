@@ -44,6 +44,8 @@ async function localStore(){
     polls:async()=>Object.entries(read().polls||{}).map(([id,p])=>({...p,id})),
     addPoll:async p=>{const d=read();(d.polls??={})["v"+p.at]={...p,votes:{}};put(d)},
     voterId:()=>user.uid,
+    updatePoll:async(id,change)=>{const d=read();Object.assign(d.polls[id],change);put(d)},
+    deletePoll:async id=>{const d=read();delete d.polls[id];put(d)},
     vote:async(id,choice)=>{const d=read();d.polls[id].votes[user.uid]={choice,name:user.displayName};put(d)},
     pages:async()=>read().pages,
     revs:async id=>read().revs.filter(r=>!id||r.page===id).sort((a,b)=>b.at-a.at).slice(0,200),
@@ -66,6 +68,11 @@ async function fireStore(){
       votes:Object.fromEntries((await F.getDocs(F.collection(d.ref,"votes"))).docs.map(v=>[v.id,v.data()]))}))),
     addPoll:p=>F.addDoc(polls,p),
     voterId:()=>au.currentUser?.uid,
+    updatePoll:(id,change)=>F.updateDoc(F.doc(polls,id),change),
+    deletePoll:async id=>{
+      for(const v of (await F.getDocs(F.collection(db,"polls",id,"votes"))).docs)await F.deleteDoc(v.ref);
+      await F.deleteDoc(F.doc(polls,id));
+    },
     vote:async(id,choice)=>{
       await au.authStateReady();
       const u=au.currentUser||(await U.signInAnonymously(au)).user;
@@ -212,6 +219,19 @@ async function votes(here){
       if(open)row.append(el("button",v.votes[store.voterId()]?.choice===i?"✓ Your vote":"Vote",{onclick:()=>act(()=>store.vote(v.id,i))}));
       box.append(row);
     });
+    if(user&&(!v.byId||v.byId===user.uid)){
+      const button=(text,onclick)=>box.append(el("button",text,{onclick})," ");
+      if(open){
+        button("Edit",()=>{
+          const title=prompt("Question",v.title);if(!title?.trim())return;
+          const options=[];
+          for(const [i,o] of v.options.entries()){const n=prompt("Option "+(i+1),o);if(!n?.trim())return;options.push(n.trim())}
+          act(()=>store.updatePoll(v.id,{title:title.trim(),options}));
+        });
+        button("Close vote",()=>{if(confirm("Close this vote now? It can’t be reopened."))act(()=>store.updatePoll(v.id,{ends:Date.now()}))});
+      }
+      button("Delete",()=>{if(confirm("Delete this vote and all its ballots?"))act(()=>store.deletePoll(v.id))});
+    }
     main.append(box);
   }
   if(!user){main.append(el("p","Anyone can vote. Log in to start a vote."));return}
@@ -221,7 +241,7 @@ async function votes(here){
   main.append(el("button","Start vote",{onclick:()=>{
     const options=o.value.split("\n").map(s=>s.trim()).filter(Boolean),days=Math.min(30,Math.max(1,Number(d.value)||3)),at=Date.now();
     if(!t.value.trim()||options.length<2){msg.textContent="Add a question and at least two options.";msg.scrollIntoView();return}
-    act(()=>store.addPoll({title:t.value.trim(),options,at,ends:at+days*864e5,by:user.displayName||"Unknown"}));
+    act(()=>store.addPoll({title:t.value.trim(),options,at,ends:at+days*864e5,by:user.displayName||"Unknown",byId:user.uid}));
   }}));
 }
 async function render(){
